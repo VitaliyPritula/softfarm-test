@@ -10,10 +10,16 @@ import type { LMap as LMapType } from '@vue-leaflet/vue-leaflet'
 const mapStore = useMapStore()
 const mapRef = ref<LMapType | null>(null)
 const searchQuery = ref('')
-const selectedPlacePolygon = ref<[number, number][][]>([])
+const loading = ref(false)
 
-// Обробка полігонів: [lat, lng] для Leaflet та центр
-const processedPolygons = rawPolygons.map((polygon) => {
+const selectedPlacePolygon = ref<[number, number][][][]>([])
+
+function colorForIndex(i: number) {
+  const hue = (i * 47) % 360
+  return `hsl(${hue} 70% 50%)`
+}
+
+const processedPolygons = rawPolygons.map((polygon, idx) => {
   const coordinates = [polygon.polygon.map((p) => [p.lat, p.lng])]
   const turfCoords = [polygon.polygon.map((p) => [p.lng, p.lat])]
   const turfPolygon = turf.polygon(turfCoords)
@@ -23,33 +29,72 @@ const processedPolygons = rawPolygons.map((polygon) => {
     name: polygon.name,
     coordinates,
     center: [centerCoords[1], centerCoords[0]] as [number, number],
+    color: colorForIndex(idx),
   }
 })
 mapStore.setPolygons(processedPolygons)
 
-// Фільтрація населений пунктів по пошуку
 const filteredPlaces = computed(() => {
   if (!searchQuery.value) return mapStore.places
   return mapStore.places.filter((p) =>
-    p.name.toLowerCase().includes(searchQuery.value.toLowerCase()),
+    (p.name || '').toLowerCase().includes(searchQuery.value.toLowerCase())
   )
 })
 
-// Вибрані полігони для маркерів
 const polygonsToShow = computed(() =>
-  mapStore.selectedPlace ? [mapStore.selectedPlace] : mapStore.polygons,
+  mapStore.selectedPlace ? [mapStore.selectedPlace] : mapStore.polygons
 )
 
-// Збір всіх координат для fitBounds
 function getAllPolygonCoordinates(): [number, number][] {
   const allCoords: [number, number][] = []
   mapStore.polygons.forEach((polygon) =>
-    polygon.coordinates.forEach((ring) => ring.forEach((coord) => allCoords.push(coord))),
+    polygon.coordinates.forEach((ring) => ring.forEach((coord) => allCoords.push(coord)))
   )
   return allCoords
 }
 
-// Після монтовання фокус на всі полігони та завантаження даних
+async function fetchPlacePolygon(place: any) {
+  try {
+    loading.value = true
+    let geo = null
+    if (place.osm_type && place.osm_id) {
+      const prefix = `${place.osm_type[0].toUpperCase()}${place.osm_id}`
+      const url = `https://nominatim.openstreetmap.org/lookup?osm_ids=${encodeURIComponent(prefix)}&format=geojson&polygon_geojson=1`
+      const res = await fetch(url)
+      if (res.ok) {
+        const data = await res.json()
+        geo = data.features?.[0]?.geometry
+      }
+    }
+
+    if (!geo) {
+      const url2 = `https://nominatim.openstreetmap.org/search?format=geojson&polygon_geojson=1&q=${encodeURIComponent(place.display_name || place.name || '')}`
+      const res2 = await fetch(url2)
+      if (res2.ok) {
+        const data2 = await res2.json()
+        geo = data2.features?.[0]?.geometry
+      }
+    }
+    return geo
+  } catch (err) {
+    console.error('fetchPlacePolygon error', err)
+  } finally {
+    loading.value = false
+  }
+  return null
+}
+
+function geojsonToLatLngArrays(geo: any): [number, number][][][] {
+  if (!geo) return []
+  if (geo.type === 'Polygon')
+    return [geo.coordinates.map((ring: number[][]) => ring.map(([lng, lat]) => [lat, lng]))]
+  if (geo.type === 'MultiPolygon')
+    return geo.coordinates.map((poly: number[][][]) =>
+      poly.map((ring: number[][]) => ring.map(([lng, lat]) => [lat, lng]))
+    )
+  return []
+}
+
 onMounted(async () => {
   await nextTick()
   const map = mapRef.value?.mapObject
@@ -58,67 +103,58 @@ onMounted(async () => {
     if (allCoords.length > 0) map.fitBounds(allCoords)
   }
 
-  // Завантажуємо населені пункти для всіх полігонів
   for (const polygon of mapStore.polygons) {
-    const place = await mapStore.fetchPlaceForPolygon(polygon)
-    // Якщо вже вибрано, встановлюємо контур
-    if (place && place.id === mapStore.selectedPlace?.id && place.polygon) {
-      selectedPlacePolygon.value = place.polygon
-    }
+    await mapStore.fetchPlaceForPolygon(polygon)
   }
 })
 
-// Watch для фокусування на вибраному пункті та завантаження контуру
 watch(
   () => mapStore.selectedPlace,
   async (place) => {
     const map = mapRef.value?.mapObject
     if (!map) return
 
+    selectedPlacePolygon.value = []
+
     if (!place) {
-      selectedPlacePolygon.value = []
       const allCoords = getAllPolygonCoordinates()
       if (allCoords.length) map.fitBounds(allCoords)
       return
     }
 
-    // Завжди одразу центр і масштаб
-    if (place.center) {
-      map.setView(place.center, 14)
-    }
+    if (place.center) map.setView(place.center, 14)
 
-    // Далі можна підвантажити полігон для червоного контуру
     if (!place.polygon) {
-      try {
-        const url = `https://nominatim.openstreetmap.org/search?format=geojson&polygon_geojson=1&q=${encodeURIComponent(place.name)}`
-        const res = await fetch(url)
-        const data = await res.json()
-        if (data.features?.[0]?.geometry?.coordinates) {
-          const geo = data.features[0].geometry
-          if (geo.type === 'Polygon') {
-            selectedPlacePolygon.value = geo.coordinates.map(ring =>
-              ring.map(([lng, lat]) => [lat, lng])
-            )
-          } else if (geo.type === 'MultiPolygon') {
-            selectedPlacePolygon.value = geo.coordinates.map(polygon =>
-              polygon.map(ring => ring.map(([lng, lat]) => [lat, lng]))
-            )
-          }
+      const geo = await fetchPlacePolygon(place)
+      const polys = geo ? geojsonToLatLngArrays(geo) : []
+      if (polys.length) {
+        selectedPlacePolygon.value = polys
+        const idx = mapStore.places.findIndex((p) => p.id === place.id)
+        if (idx !== -1) {
+          const updated = [...mapStore.places]
+          updated[idx] = { ...updated[idx], polygon: polys }
+          mapStore.setPlaces(updated)
+          if (mapStore.selectedPlace?.id === updated[idx].id)
+            mapStore.setSelectedPlace(updated[idx])
         }
-      } catch (err) {
-        console.error('Error fetching place polygon:', err)
       }
     } else {
-      selectedPlacePolygon.value = place.polygon.map(ring =>
-        ring.map(([lat, lng]) => [lat, lng])
+      selectedPlacePolygon.value = Array.isArray(place.polygon[0][0][0])
+        ? (place.polygon as [number, number][][][])
+        : [place.polygon as [number, number][][]]
+    }
+
+    if (selectedPlacePolygon.value.length) {
+      const bounds: [number, number][] = []
+      selectedPlacePolygon.value.forEach((poly) =>
+        poly.forEach((ring) => ring.forEach((pt) => bounds.push(pt)))
       )
+      if (bounds.length) map.fitBounds(bounds)
     }
   },
   { immediate: true }
 )
 
-
-// Кнопка "Назад"
 function resetSelection() {
   mapStore.setSelectedPlace(null)
 }
@@ -129,18 +165,17 @@ const center = ref<[number, number]>([49, 32])
 
 <template>
   <div class="app" style="display: flex; height: 100vh">
-    <!-- Сайдбар -->
-    <div
-      class="sidebar"
-      style="width: 300px; padding: 1rem; border-right: 1px solid #ccc; overflow-y: auto"
-    >
+    <div class="sidebar" style="width: 300px; padding: 1rem; border-right: 1px solid #ccc; overflow-y: auto">
       <input
         v-model="searchQuery"
         placeholder="Пошук населеного пункту"
         style="width: 100%; margin-bottom: 1rem; padding: 0.5rem"
       />
       <button @click="resetSelection()" style="margin-top: 1rem; padding: 0.5rem">Назад</button>
-      <ul v-if="!mapStore.selectedPlace">
+
+      <div v-if="loading" style="padding: 1rem; color: gray">Завантаження контуру...</div>
+
+      <ul v-if="!mapStore.selectedPlace && !loading">
         <li
           v-for="place in filteredPlaces"
           :key="place.id"
@@ -150,7 +185,8 @@ const center = ref<[number, number]>([49, 32])
           {{ place.name }}
         </li>
       </ul>
-      <div v-else>
+
+      <div v-else-if="mapStore.selectedPlace && !loading">
         <h3>{{ mapStore.selectedPlace.name }}</h3>
         <p
           v-for="(value, key) in mapStore.selectedPlace"
@@ -162,25 +198,29 @@ const center = ref<[number, number]>([49, 32])
       </div>
     </div>
 
-    <!-- Карта -->
     <LMap ref="mapRef" style="flex: 1; width: 100%" :zoom="zoom" :center="center">
       <LTileLayer
         url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
         attribution="© OpenStreetMap contributors"
       />
 
-      <!-- Полігони -->
       <LPolygon
         v-for="polygon in processedPolygons"
         :key="polygon.id"
         :lat-lngs="polygon.coordinates"
-        color="#3388ff"
+        :color="polygon.color"
+        :fill-color="polygon.color"
+        :fill-opacity="0.4"
       />
 
-      <!-- Контур вибраного населеного пункту -->
-      <LPolygon v-if="selectedPlacePolygon.length" :lat-lngs="selectedPlacePolygon" color="red" />
+      <LPolygon
+        v-for="(poly, i) in selectedPlacePolygon"
+        :key="'sel-poly-' + i"
+        :lat-lngs="poly"
+        color="red"
+        :fill-color="'rgba(255,0,0,0.15)'"
+      />
 
-      <!-- Маркери центрів / вибраний пункт -->
       <LMarker
         v-for="polygon in polygonsToShow"
         :key="'center-' + polygon.id"
